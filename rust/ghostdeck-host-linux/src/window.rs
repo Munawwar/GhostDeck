@@ -3421,20 +3421,20 @@ fn begin_workspace_inline_rename(state: &State, workspace_id: &str) {
     }
 
     // The compact sidebar hides the name, so edit it in a popover instead.
-    if state.borrow().sidebar_compact {
+    let popover = state.borrow().sidebar_compact.then(|| {
         let popover = gtk::Popover::builder()
             .child(&entry)
             .position(gtk::PositionType::Right)
             .build();
         popover.set_parent(&parent.parent().unwrap_or_else(|| parent.clone().upcast()));
-        popover.connect_closed(|popover| {
-            let popover = popover.clone();
-            glib::idle_add_local_once(move || popover.unparent());
-        });
-        popover.popup();
-    } else {
-        label.set_visible(false);
-        parent.insert_child_after(&entry, Some(&label));
+        popover
+    });
+    match &popover {
+        Some(popover) => popover.popup(),
+        None => {
+            label.set_visible(false);
+            parent.insert_child_after(&entry, Some(&label));
+        }
     }
     entry.grab_focus();
     entry.select_region(0, -1);
@@ -3455,35 +3455,56 @@ fn begin_workspace_inline_rename(state: &State, workspace_id: &str) {
             let next_name = entry.text().trim().to_string();
             if !next_name.is_empty() {
                 label_for_commit.set_label(&next_name);
-                let mut s = state_for_commit.borrow_mut();
-                if let Some(workspace) = s
+                if let Some(workspace) = state_for_commit
+                    .borrow_mut()
                     .workspaces
                     .iter_mut()
                     .find(|workspace| workspace.id == workspace_id)
                 {
                     workspace.name = next_name;
                 }
-                sync_sidebar_rows(&s);
-                drop(s);
+                // Shared borrow: syncing can close the popover, whose handler reads state.
+                sync_sidebar_rows(&state_for_commit.borrow());
                 request_session_save(&state_for_commit);
             }
 
-            label_for_commit.set_visible(true);
             match entry.ancestor(gtk::Popover::static_type()) {
                 Some(popover) => popover.downcast::<gtk::Popover>().unwrap().popdown(),
-                None => parent_for_commit.remove(entry),
+                None => {
+                    label_for_commit.set_visible(true);
+                    parent_for_commit.remove(entry);
+                }
             }
         }
     };
 
+    // Dropping the focused entry hands focus to the sidebar list, which selects
+    // (switches to) the row that receives it, so hand it to the terminal first.
+    let focus_terminal = {
+        let state = state.clone();
+        move || {
+            let root = state.borrow().active_workspace().map(|ws| ws.root.clone());
+            root.iter().for_each(focus_workspace_entrypoint);
+        }
+    };
     {
-        let commit = commit.clone();
+        let (commit, focus_terminal) = (commit.clone(), focus_terminal.clone());
         entry.connect_activate(move |entry| {
+            focus_terminal();
             commit(entry);
         });
     }
-    {
-        let commit = commit.clone();
+    // On Wayland the popover grabs keyboard focus from the window, so a focus-leave
+    // commit would fire as soon as it opens; commit when it closes instead.
+    if let Some(popover) = popover {
+        let entry = entry.clone();
+        popover.connect_closed(move |popover| {
+            focus_terminal();
+            commit(&entry);
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+    } else {
         let focus = gtk::EventControllerFocus::new();
         focus.connect_leave(move |controller| {
             if let Some(widget) = controller.widget() {
