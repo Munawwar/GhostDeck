@@ -1030,8 +1030,10 @@ fn sync_sidebar_rows(state: &AppState) {
         };
         workspace.avatar.set_label(&label);
         workspace.avatar.set_tooltip_text(Some(&workspace.name));
-        workspace.avatar.set_visible(state.sidebar_compact);
-        let mut sibling = workspace.avatar.next_sibling();
+        // The avatar sits in an overlay with its attention badge; toggle that slot.
+        let slot = workspace.avatar.parent().expect("avatar overlay");
+        slot.set_visible(state.sidebar_compact);
+        let mut sibling = slot.next_sibling();
         while let Some(widget) = sibling {
             widget.set_visible(!state.sidebar_compact);
             sibling = widget.next_sibling();
@@ -1328,6 +1330,14 @@ row:selected .ghostdeck-ws-name {
     font-weight: 700;
     margin-top: -3px;
     margin-right: -3px;
+}
+.ghostdeck-ws-avatar-badge {
+    min-width: 16px;
+    min-height: 16px;
+    border-radius: 8px;
+    padding: 0 3px;
+    font-size: 10px;
+    margin: -3px -3px 0 0;
 }
 .ghostdeck-sidebar-row-unread,
 .ghostdeck-sidebar-row-close-warning {
@@ -3152,16 +3162,31 @@ fn build_sidebar_row(
     actions.append(&bell_button);
     actions.append(&favorite_button);
 
-    let avatar = gtk::Label::builder()
+    let avatar = gtk::Label::new(None);
+    avatar.add_css_class("ghostdeck-ws-avatar");
+    // Compact mode hides the bell, so mirror its tab count onto the avatar.
+    let avatar_badge = gtk::Label::builder()
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Start)
+        .css_classes(["ghostdeck-ws-badge", "ghostdeck-ws-avatar-badge"])
+        .build();
+    for property in ["label", "visible"] {
+        attention_badge
+            .bind_property(property, &avatar_badge, property)
+            .sync_create()
+            .build();
+    }
+    let avatar_slot = gtk::Overlay::builder()
+        .child(&avatar)
         .hexpand(true)
         .halign(gtk::Align::Center)
         .visible(false)
         .build();
-    avatar.add_css_class("ghostdeck-ws-avatar");
+    avatar_slot.add_overlay(&avatar_badge);
 
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     content.add_css_class("ghostdeck-sidebar-row-box");
-    content.append(&avatar);
+    content.append(&avatar_slot);
     content.append(&details);
     content.append(&actions);
 
