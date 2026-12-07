@@ -105,7 +105,7 @@ Repository maintainability rules live in [`docs/maintainability.md`](docs/mainta
 
 ## Agent integrations
 
-GhostDeck provides hooks for Codex, Claude Code, and Gemini CLI by default;
+GhostDeck provides hooks for Codex, Claude Code, Gemini CLI, and Antigravity CLI (`agy`) by default;
 OpenCode hooks can be installed explicitly. Every terminal GhostDeck spawns auto-exports
 `GHOSTDECK_WORKSPACE_ID` / `GHOSTDECK_SURFACE_ID` / `GHOSTDECK_PANE_ID` /
 `GHOSTDECK_TAB_ID` / `GHOSTDECK_SOCKET`, so the CLI auto-targets the right place
@@ -159,7 +159,7 @@ See the auto-generated `AGENTS.md` (written into the shared cwd) for
 the full protocol spec, peer table, and editable Policies section.
 
 Checked-in hook templates live in [`hooks/`](hooks/). They mirror the default
-`ghostdeck hooks setup` targets: Codex, Claude Code, and Gemini CLI. Install the
+`ghostdeck hooks setup` targets: Codex, Claude Code, Gemini CLI, and Antigravity CLI. Install the
 OpenCode integration explicitly with `ghostdeck hooks setup opencode`.
 
 Coding agents working on **ghostdeck itself** should read [`AGENTS.md`](AGENTS.md)

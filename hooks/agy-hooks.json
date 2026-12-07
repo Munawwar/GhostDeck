@@ -1,0 +1,25 @@
+{
+  "ghostdeck": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "[ \"${GHOSTDECK_AGY_HOOKS_DISABLED:-}\" != \"1\" ] && ghostdeck --json hooks agy session-start || echo '{\"continue\":true,\"suppressOutput\":false}'",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "[ \"${GHOSTDECK_AGY_HOOKS_DISABLED:-}\" != \"1\" ] && ghostdeck --json hooks agy prompt-submit || echo '{\"continue\":true,\"suppressOutput\":false}'",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "[ \"${GHOSTDECK_AGY_HOOKS_DISABLED:-}\" != \"1\" ] && ghostdeck --json hooks agy stop || echo '{\"continue\":true,\"suppressOutput\":false}'",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -14,6 +14,8 @@ pub(crate) enum AgentKind {
     Codex,
     OpenCode,
     Gemini,
+    /// Antigravity CLI (`agy`).
+    Antigravity,
 }
 
 impl AgentKind {
@@ -23,6 +25,7 @@ impl AgentKind {
             "codex" => Some(Self::Codex),
             "opencode" | "open-code" => Some(Self::OpenCode),
             "gemini" => Some(Self::Gemini),
+            "agy" | "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -33,6 +36,7 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Gemini => "gemini",
+            Self::Antigravity => "agy",
         }
     }
 
@@ -42,6 +46,7 @@ impl AgentKind {
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
             Self::Gemini => "Gemini",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -51,6 +56,7 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Gemini => "gemini",
+            Self::Antigravity => "agy",
         }
     }
 }
@@ -312,6 +318,11 @@ pub(crate) fn build_resume_command(
             parts.push(session_id);
             parts.extend(preserved_tail);
         }
+        AgentKind::Antigravity => {
+            parts.push("--conversation".to_string());
+            parts.push(session_id);
+            parts.extend(preserved_tail);
+        }
         AgentKind::Claude | AgentKind::Gemini => {
             parts.push("--resume".to_string());
             parts.push(session_id);
@@ -406,6 +417,13 @@ fn is_resume_selector(kind: AgentKind, arg: &str) -> bool {
         AgentKind::OpenCode => arg == "--session" || arg.starts_with("--session="),
         AgentKind::Claude | AgentKind::Gemini => {
             arg == "--resume" || arg.starts_with("--resume=") || arg == "--continue"
+        }
+        AgentKind::Antigravity => {
+            matches!(
+                arg,
+                "-r" | "--resume" | "--conversation" | "-c" | "--continue"
+            ) || arg.starts_with("--resume=")
+                || arg.starts_with("--conversation=")
         }
     }
 }
@@ -592,6 +610,31 @@ mod tests {
         assert_eq!(
             command,
             "cd '/tmp/project one' && 'codex' 'resume' '--model' 'gpt-5.5' '--config' 'profile=work' 'sess-123'"
+        );
+    }
+
+    #[test]
+    fn antigravity_resume_drops_earlier_conversation_selectors() {
+        let launch = AgentLaunchCommandRecord {
+            executable: "agy".to_string(),
+            arguments: [
+                "agy",
+                "-c",
+                "--conversation=old",
+                "--model",
+                "m",
+                "-r",
+                "older",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            cwd: None,
+            environment: Default::default(),
+            captured_at: 0.0,
+        };
+        assert_eq!(
+            build_resume_command(AgentKind::Antigravity, "conv-1", Some(&launch), Some("/p")),
+            Some("cd '/p' && 'agy' '--conversation' 'conv-1' '--model' 'm'".to_string())
         );
     }
 }

@@ -1924,7 +1924,7 @@ fn offer_agent_setup(state: &State) {
         .message("Set up agent integrations?")
         .detail(
             "Runs `ghostdeck hooks setup` and `ghostdeck skill setup`. This edits agent user \
-             settings to add session restore for Claude Code, Codex and Gemini CLI and better \
+             settings to add session restore for Claude Code, Codex, Gemini CLI and Antigravity CLI and better \
              Claude Code notifications, and installs the GhostDeck skill for Codex. Restart \
              running agents to apply it.",
         )

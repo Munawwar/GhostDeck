@@ -200,7 +200,7 @@ fn parse_global_args() -> Result<GlobalOptions> {
 
 fn print_help() {
     println!(
-        "ghostdeck CLI\n\nUsage: ghostdeck [--socket <path>] [--json] [--id-format refs|both|uuids] <command> [args...]\n       ghostdeck\n\nRunning `ghostdeck` with no arguments launches the GTK app.\n\nCommon commands:\n  identify [--workspace <id|ref>] [--surface <id|ref>]\n  list-panels [--workspace <id|ref>]\n  list-panes [--workspace <id|ref>]\n  list-workspaces\n  surface-health [--workspace <id|ref>]\n  send [--workspace <id|ref>] [--surface <id|ref>] <text>\n  send-key [--workspace <id|ref>] [--surface <id|ref>] <key>\n  new-workspace [--cwd <path>] [--command <text>]\n  close-workspace --workspace <id|ref>\n  sidebar-state --workspace <id|ref>\n  new-surface [--workspace <id|ref>]\n  rename-workspace [--workspace <id|ref>] <title>\n  rename-window [--workspace <id|ref>] <title>\n  rename-tab [--workspace <id|ref>] [--tab <id|ref>] <title>\n  read-screen [--workspace <id|ref>] [--surface <id|ref>] [--scrollback] [--lines <n>]\n  capture-pane (alias of read-screen)\n  tab-action --action <name> [--workspace <id|ref>] [--tab <id|ref>] [--title <text>]\n\nAgent integrations:\n  notify [--workspace <id|ref>] [--subtitle <text>] [--body <text>] <title>\n  hooks setup [agent] | hooks uninstall [agent] | hooks <agent> <event>\n  claude-hook | opencode-hook | gemini-hook --event <name> [--subtitle <text>] [--body <text>] [--title <text>]\n  agent-team [--agents codex,claude[,opencode,gemini]] [--cwd <path>] [--no-launch] [--dry-run]\n      Adds peer surfaces in the caller's tab, launches each CLI\n      there, and writes AGENTS.md describing the <agent-msg>\n      XML protocol so peers can talk via\n      `ghostdeck send --surface <peer-surface-id> <envelope>`.\n"
+        "ghostdeck CLI\n\nUsage: ghostdeck [--socket <path>] [--json] [--id-format refs|both|uuids] <command> [args...]\n       ghostdeck\n\nRunning `ghostdeck` with no arguments launches the GTK app.\n\nCommon commands:\n  identify [--workspace <id|ref>] [--surface <id|ref>]\n  list-panels [--workspace <id|ref>]\n  list-panes [--workspace <id|ref>]\n  list-workspaces\n  surface-health [--workspace <id|ref>]\n  send [--workspace <id|ref>] [--surface <id|ref>] <text>\n  send-key [--workspace <id|ref>] [--surface <id|ref>] <key>\n  new-workspace [--cwd <path>] [--command <text>]\n  close-workspace --workspace <id|ref>\n  sidebar-state --workspace <id|ref>\n  new-surface [--workspace <id|ref>]\n  rename-workspace [--workspace <id|ref>] <title>\n  rename-window [--workspace <id|ref>] <title>\n  rename-tab [--workspace <id|ref>] [--tab <id|ref>] <title>\n  read-screen [--workspace <id|ref>] [--surface <id|ref>] [--scrollback] [--lines <n>]\n  capture-pane (alias of read-screen)\n  tab-action --action <name> [--workspace <id|ref>] [--tab <id|ref>] [--title <text>]\n\nAgent integrations:\n  notify [--workspace <id|ref>] [--subtitle <text>] [--body <text>] <title>\n  hooks setup [agent] | hooks uninstall [agent] | hooks <agent> <event>\n  claude-hook | opencode-hook | gemini-hook --event <name> [--subtitle <text>] [--body <text>] [--title <text>]\n  agent-team [--agents codex,claude[,opencode,gemini,agy]] [--cwd <path>] [--no-launch] [--dry-run]\n      Adds peer surfaces in the caller's tab, launches each CLI\n      there, and writes AGENTS.md describing the <agent-msg>\n      XML protocol so peers can talk via\n      `ghostdeck send --surface <peer-surface-id> <envelope>`.\n"
     );
     println!(
         "  add-surface [--cwd <directory>] [--cmd <shell-command>]\n      Adds terminal surfaces to the caller's tab in columns of up to 3."
@@ -935,9 +935,27 @@ fn agent_hook_notification(
                 .unwrap_or("waiting for input")
                 .to_owned(),
         )),
+        // The user is right there when they cancel (agy).
+        "Stop" | "stop" if hook_str(payload, &["terminationReason"]) == Some("USER_CANCELED") => {
+            None
+        }
         "Stop" | "stop" | "SubagentStop" => Some((
             format!("{label} finished"),
             hook_str(payload, &["last_assistant_message", "message", "reason"])
+                .map(str::to_owned)
+                .or_else(|| {
+                    // agy only points at its transcript: the reply is the last
+                    // model step with text.
+                    let transcript = fs::read_to_string(hook_str(payload, &["transcriptPath"])?);
+                    transcript.ok()?.lines().rev().find_map(|line| {
+                        let step: Value = serde_json::from_str(line).ok()?;
+                        (step["type"] == "PLANNER_RESPONSE")
+                            .then(|| step["content"].as_str().map(str::to_owned))
+                            .flatten()
+                            .filter(|text| !text.trim().is_empty())
+                    })
+                })
+                .as_deref()
                 .unwrap_or("task complete")
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -1077,9 +1095,11 @@ fn persist_agent_hook_session(
                     "marked_resumed"
                 },
                 store.lookup(&session_id).and_then(|record| match record {
+                    // A resumed agent's old pid is dead; the next hook reports the new one.
                     Some(record) => store.upsert(
                         agent_hooks::AgentHookSessionRecord {
                             exited_at: exited.then(agent_hooks::now_seconds),
+                            pid: record.pid.filter(|_| exited),
                             ..record
                         },
                         false,
@@ -1171,7 +1191,8 @@ fn persist_agent_hook_session(
         exited_at: None,
         idle,
     };
-    let result = store.upsert(record, starting);
+    // agy sends no SessionStart on resume, so a session first seen here is new too.
+    let result = store.upsert(record, starting || existing.is_none());
     if result.is_ok() {
         write_agent_hook_debug(
             agent,
@@ -1186,12 +1207,15 @@ fn persist_agent_hook_session(
 }
 
 fn hook_session_id(payload: &Value) -> Option<String> {
-    hook_str(payload, &["session_id", "sessionId", "sessionID"])
-        .map(str::to_string)
-        .or_else(|| ghostdeck_env_value("CLAUDE_CODE_SESSION_ID"))
-        .or_else(|| ghostdeck_env_value("CLAUDE_SESSION_ID"))
-        .or_else(|| hook_session_id_from_transcript(payload))
-        .filter(|value| !value.trim().is_empty())
+    hook_str(
+        payload,
+        &["session_id", "sessionId", "sessionID", "conversationId"],
+    )
+    .map(str::to_string)
+    .or_else(|| ghostdeck_env_value("CLAUDE_CODE_SESSION_ID"))
+    .or_else(|| ghostdeck_env_value("CLAUDE_SESSION_ID"))
+    .or_else(|| hook_session_id_from_transcript(payload))
+    .filter(|value| !value.trim().is_empty())
 }
 
 fn hook_session_id_from_transcript(payload: &Value) -> Option<String> {
@@ -1472,6 +1496,7 @@ fn default_hook_targets() -> Vec<agent_hooks::AgentKind> {
         agent_hooks::AgentKind::Codex,
         agent_hooks::AgentKind::Claude,
         agent_hooks::AgentKind::Gemini,
+        agent_hooks::AgentKind::Antigravity,
     ]
 }
 
@@ -1509,6 +1534,28 @@ fn install_hook_target(agent: agent_hooks::AgentKind) -> Result<()> {
                 ("SessionEnd", "session-end"),
             ],
         ),
+        // agy maps hook names to events with flat handler lists. It has no
+        // end/notification events, and PreToolUse is left out on purpose: agy
+        // denies the tool call when a hook doesn't return a decision.
+        agent_hooks::AgentKind::Antigravity => {
+            let path = antigravity_hooks_path();
+            let mut root = read_json_object(&path)?;
+            let mut spec = Map::new();
+            for (agy_event, event) in [
+                ("SessionStart", "session-start"),
+                ("PreInvocation", "prompt-submit"),
+                ("Stop", "stop"),
+            ] {
+                let handler = json!({
+                    "type": "command",
+                    "command": hook_command(agent, event)?,
+                    "timeout": hook_timeout(agent),
+                });
+                spec.insert(agy_event.to_string(), json!([handler]));
+            }
+            root.insert("ghostdeck".to_string(), Value::Object(spec));
+            write_json_object(&path, &root)
+        }
     }
 }
 
@@ -1525,6 +1572,15 @@ fn uninstall_hook_target(agent: agent_hooks::AgentKind) -> Result<()> {
             opencode_config_unregister_plugin()
         }
         agent_hooks::AgentKind::Gemini => uninstall_json_hooks(&gemini_settings_path(), agent),
+        agent_hooks::AgentKind::Antigravity => {
+            let path = antigravity_hooks_path();
+            if !path.exists() {
+                return Ok(());
+            }
+            let mut root = read_json_object(&path)?;
+            root.remove("ghostdeck");
+            write_json_object(&path, &root)
+        }
     }
 }
 
@@ -1625,8 +1681,10 @@ fn install_json_hooks(
 
 fn hook_timeout(agent: agent_hooks::AgentKind) -> u64 {
     match agent {
-        // Claude and Codex take seconds; Gemini takes milliseconds.
-        agent_hooks::AgentKind::Claude | agent_hooks::AgentKind::Codex => 5,
+        // Claude, Codex and agy take seconds; Gemini takes milliseconds.
+        agent_hooks::AgentKind::Claude
+        | agent_hooks::AgentKind::Codex
+        | agent_hooks::AgentKind::Antigravity => 5,
         agent_hooks::AgentKind::Gemini => 5000,
         agent_hooks::AgentKind::OpenCode => 0,
     }
@@ -1741,6 +1799,7 @@ fn hook_marker(agent: agent_hooks::AgentKind) -> &'static str {
         agent_hooks::AgentKind::Codex => "hooks codex",
         agent_hooks::AgentKind::OpenCode => "hooks opencode",
         agent_hooks::AgentKind::Gemini => "hooks gemini",
+        agent_hooks::AgentKind::Antigravity => "hooks agy",
     }
 }
 
@@ -1803,6 +1862,12 @@ fn gemini_settings_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".gemini/settings.json")
+}
+
+fn antigravity_hooks_path() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".gemini/config/hooks.json")
 }
 
 fn opencode_config_dir() -> PathBuf {
@@ -2012,6 +2077,7 @@ fn agent_launch_command(agent: &str) -> Option<(&'static str, String)> {
         "claude" | "claude-code" => Some(("claude", "claude".to_string())),
         "opencode" => Some(("opencode", "opencode".to_string())),
         "gemini" | "gemini-cli" => Some(("gemini", "gemini".to_string())),
+        "agy" | "antigravity" => Some(("agy", "agy".to_string())),
         _ => None,
     }
 }
@@ -3396,9 +3462,34 @@ mod cli_arg_tests {
                 agent_hooks::AgentKind::Codex,
                 agent_hooks::AgentKind::Claude,
                 agent_hooks::AgentKind::Gemini,
+                agent_hooks::AgentKind::Antigravity,
             ]
         );
         assert!(!default_hook_targets().contains(&agent_hooks::AgentKind::OpenCode));
+    }
+
+    #[test]
+    fn antigravity_stop_reads_the_reply_from_its_transcript() {
+        use agent_hooks::AgentKind::Antigravity;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = dir.path().join("transcript_full.jsonl");
+        let steps = [
+            json!({"type": "USER_INPUT", "content": "hi"}),
+            json!({"type": "PLANNER_RESPONSE", "content": "All  done"}),
+            json!({"type": "PLANNER_RESPONSE", "tool_calls": "[]"}),
+        ];
+        let lines: Vec<_> = steps.iter().map(Value::to_string).collect();
+        fs::write(&transcript, lines.join("\n")).expect("write transcript");
+        let stop =
+            |reason| json!({"terminationReason": reason, "transcriptPath": transcript.to_str()});
+        assert_eq!(
+            agent_hook_notification(Antigravity, "stop", &stop("NO_TOOL_CALL")),
+            Some(("Antigravity finished".to_string(), "All done".to_string()))
+        );
+        assert_eq!(
+            agent_hook_notification(Antigravity, "stop", &stop("USER_CANCELED")),
+            None
+        );
     }
 
     #[test]
@@ -3595,6 +3686,7 @@ mod agent_team_tests {
             "opencode",
             "gemini",
             "gemini-cli",
+            "agy",
         ] {
             assert!(
                 agent_launch_command(agent).is_some(),

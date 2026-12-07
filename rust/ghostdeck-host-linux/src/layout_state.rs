@@ -139,6 +139,7 @@ pub enum RestorableAgentKind {
     Codex,
     OpenCode,
     Gemini,
+    Antigravity,
 }
 
 impl RestorableAgentKind {
@@ -148,6 +149,7 @@ impl RestorableAgentKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Gemini => "gemini",
+            Self::Antigravity => "agy",
         }
     }
 
@@ -157,6 +159,7 @@ impl RestorableAgentKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Gemini => "gemini",
+            Self::Antigravity => "agy",
         }
     }
 }
@@ -729,6 +732,7 @@ fn hook_session_files(
         RestorableAgentKind::Codex,
         RestorableAgentKind::OpenCode,
         RestorableAgentKind::Gemini,
+        RestorableAgentKind::Antigravity,
     ]
     .into_iter()
     .filter_map(|kind| {
@@ -738,6 +742,16 @@ fn hook_session_files(
     })
 }
 
+impl HookSessionRecord {
+    /// Some agents can't report quitting (agy, or any agent that crashed or was
+    /// killed): a recorded process that's gone means the agent isn't running.
+    /// No pid means unknown, e.g. a restored agent that hasn't reported yet.
+    fn process_alive(&self) -> Option<bool> {
+        self.pid
+            .map(|pid| Path::new(&format!("/proc/{pid}")).exists())
+    }
+}
+
 /// Surfaces whose agent is alive and waiting for a prompt: closing them
 /// interrupts nothing, so they don't need a close warning.
 pub fn idle_agent_surface_ids() -> HashSet<String> {
@@ -745,41 +759,42 @@ pub fn idle_agent_surface_ids() -> HashSet<String> {
     hook_session_files(&dir)
         .flat_map(|(_, file)| file.sessions.into_values())
         .filter(|record| {
-            record.idle
-                && record.exited_at.is_none()
-                && record
-                    .pid
-                    .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+            record.idle && record.exited_at.is_none() && record.process_alive() == Some(true)
         })
         .map(|record| record.surface_id)
         .collect()
 }
 
-/// Called when a command finishes in a terminal: if the user had quit the
-/// agent there before that command started, they moved on, so stop restoring
-/// it. The CLI owns the hook store, so ask it to drop the record.
+/// Called when a command finishes in a terminal: if the agent there had
+/// quit (or died) before that command started, the user moved on, so stop
+/// restoring it. The CLI owns the hook store, so ask it to drop the record.
+/// The agent's own command started before its last report, so it never counts.
 pub fn forget_exited_agent(workspace_id: &str, surface_id: &str, command_started_at: f64) {
     send_hook_event("cleanup", |record| {
         record.workspace_id == workspace_id
             && record.surface_id == surface_id
-            && record.exited_at.is_some_and(|at| at < command_started_at)
+            && match record.exited_at {
+                Some(at) => at < command_started_at,
+                None => {
+                    record.process_alive() == Some(false) && record.updated_at < command_started_at
+                }
+            }
     });
 }
 
 /// Called on window close: a command still running where the user quit an
-/// agent means they moved on, even though it hasn't finished yet.
+/// agent (or it died) means they moved on, even though it hasn't finished yet.
 pub fn forget_exited_agents_on(surface_ids: &HashSet<String>) {
     send_hook_event("cleanup", |record| {
-        record.exited_at.is_some() && surface_ids.contains(&record.surface_id)
+        surface_ids.contains(&record.surface_id)
+            && (record.exited_at.is_some() || record.process_alive() == Some(false))
     });
 }
 
-/// Called when restoring a session the user had quit: it's running again, but
-/// Codex reports nothing until the next prompt.
+/// Called when restoring a session: it's running again, under a new process
+/// that some agents (Codex, agy) only report on the next prompt.
 pub fn mark_agent_resumed(session_id: &str) {
-    send_hook_event("restore-resume", |record| {
-        record.session_id == session_id && record.exited_at.is_some()
-    });
+    send_hook_event("restore-resume", |record| record.session_id == session_id);
 }
 
 fn send_hook_event(event: &str, matches: impl Fn(&HookSessionRecord) -> bool) {
@@ -1072,6 +1087,11 @@ fn build_resume_command(
             parts.push(session_id.clone());
             parts.extend(preserved_tail);
         }
+        RestorableAgentKind::Antigravity => {
+            parts.push("--conversation".to_string());
+            parts.push(session_id.clone());
+            parts.extend(preserved_tail);
+        }
         RestorableAgentKind::Claude | RestorableAgentKind::Gemini => {
             parts.push("--resume".to_string());
             parts.push(session_id.clone());
@@ -1173,6 +1193,13 @@ fn is_resume_selector(kind: RestorableAgentKind, arg: &str) -> bool {
         RestorableAgentKind::OpenCode => arg == "--session" || arg.starts_with("--session="),
         RestorableAgentKind::Claude | RestorableAgentKind::Gemini => {
             arg == "--resume" || arg.starts_with("--resume=") || arg == "--continue"
+        }
+        RestorableAgentKind::Antigravity => {
+            matches!(
+                arg,
+                "-r" | "--resume" | "--conversation" | "-c" | "--continue"
+            ) || arg.starts_with("--resume=")
+                || arg.starts_with("--conversation=")
         }
     }
 }
