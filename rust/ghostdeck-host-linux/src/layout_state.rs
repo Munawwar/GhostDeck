@@ -745,10 +745,28 @@ fn hook_session_files(
 impl HookSessionRecord {
     /// Some agents can't report quitting (agy, or any agent that crashed or was
     /// killed): a recorded process that's gone means the agent isn't running.
-    /// No pid means unknown, e.g. a restored agent that hasn't reported yet.
-    fn process_alive(&self) -> Option<bool> {
-        self.pid
-            .map(|pid| Path::new(&format!("/proc/{pid}")).exists())
+    /// A restored agy or Codex reports its pid only on its next prompt, so
+    /// until then look for the agent among the surface's processes.
+    fn process_alive(&self, kind: RestorableAgentKind) -> Option<bool> {
+        if let Some(pid) = self.pid {
+            return Some(Path::new(&format!("/proc/{pid}")).exists());
+        }
+        let surface_env = format!("GHOSTDECK_SURFACE_ID={}", self.surface_id);
+        let processes = fs::read_dir("/proc").ok()?.flatten();
+        Some(processes.into_iter().any(|entry| {
+            let dir = entry.path();
+            let runs_agent = fs::read(dir.join("cmdline")).is_ok_and(|raw| {
+                raw.split(|byte| *byte == 0)
+                    .take(2)
+                    .filter_map(|arg| Path::new(std::str::from_utf8(arg).ok()?).file_name())
+                    .any(|name| name.to_string_lossy().contains(kind.store_name()))
+            });
+            runs_agent
+                && fs::read(dir.join("environ")).is_ok_and(|env| {
+                    env.split(|byte| *byte == 0)
+                        .any(|var| var == surface_env.as_bytes())
+                })
+        }))
     }
 }
 
@@ -757,11 +775,15 @@ impl HookSessionRecord {
 pub fn idle_agent_surface_ids() -> HashSet<String> {
     let dir = agent_hook_state_dir();
     hook_session_files(&dir)
-        .flat_map(|(_, file)| file.sessions.into_values())
-        .filter(|record| {
-            record.idle && record.exited_at.is_none() && record.process_alive() == Some(true)
+        .flat_map(|(kind, file)| {
+            file.sessions
+                .into_values()
+                .map(move |record| (kind, record))
         })
-        .map(|record| record.surface_id)
+        .filter(|(kind, record)| {
+            record.idle && record.exited_at.is_none() && record.process_alive(*kind) == Some(true)
+        })
+        .map(|(_, record)| record.surface_id)
         .collect()
 }
 
@@ -770,13 +792,14 @@ pub fn idle_agent_surface_ids() -> HashSet<String> {
 /// restoring it. The CLI owns the hook store, so ask it to drop the record.
 /// The agent's own command started before its last report, so it never counts.
 pub fn forget_exited_agent(workspace_id: &str, surface_id: &str, command_started_at: f64) {
-    send_hook_event("cleanup", |record| {
+    send_hook_event("cleanup", |kind, record| {
         record.workspace_id == workspace_id
             && record.surface_id == surface_id
             && match record.exited_at {
                 Some(at) => at < command_started_at,
                 None => {
-                    record.process_alive() == Some(false) && record.updated_at < command_started_at
+                    record.updated_at < command_started_at
+                        && record.process_alive(kind) == Some(false)
                 }
             }
     });
@@ -785,21 +808,27 @@ pub fn forget_exited_agent(workspace_id: &str, surface_id: &str, command_started
 /// Called on window close: a command still running where the user quit an
 /// agent (or it died) means they moved on, even though it hasn't finished yet.
 pub fn forget_exited_agents_on(surface_ids: &HashSet<String>) {
-    send_hook_event("cleanup", |record| {
+    send_hook_event("cleanup", |kind, record| {
         surface_ids.contains(&record.surface_id)
-            && (record.exited_at.is_some() || record.process_alive() == Some(false))
+            && (record.exited_at.is_some() || record.process_alive(kind) == Some(false))
     });
 }
 
 /// Called when restoring a session: it's running again, under a new process
 /// that some agents (Codex, agy) only report on the next prompt.
 pub fn mark_agent_resumed(session_id: &str) {
-    send_hook_event("restore-resume", |record| record.session_id == session_id);
+    send_hook_event("restore-resume", |_, record| {
+        record.session_id == session_id
+    });
 }
 
-fn send_hook_event(event: &str, matches: impl Fn(&HookSessionRecord) -> bool) {
+fn send_hook_event(event: &str, matches: impl Fn(RestorableAgentKind, &HookSessionRecord) -> bool) {
     for (kind, file) in hook_session_files(&agent_hook_state_dir()) {
-        for record in file.sessions.values().filter(|record| matches(record)) {
+        for record in file
+            .sessions
+            .values()
+            .filter(|record| matches(kind, record))
+        {
             let payload = serde_json::json!({
                 "session_id": record.session_id,
                 "hook_event_name": event,
@@ -2388,5 +2417,30 @@ mod tests {
             DEFAULT_SPLIT_RATIO
         );
         assert_eq!(snapshot_split_ratio(0, 0, None), DEFAULT_SPLIT_RATIO);
+    }
+
+    #[test]
+    fn restored_agent_without_pid_is_found_among_its_surface_processes() {
+        let surface_id = format!("alive-test-{}", std::process::id());
+        let record: HookSessionRecord = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "workspace_id": "w", "surface_id": surface_id, "updated_at": 0.0,
+        }))
+        .expect("record");
+        let alive = || record.process_alive(RestorableAgentKind::Antigravity);
+        assert_eq!(alive(), Some(false));
+
+        let mut agent = std::process::Command::new("bash")
+            .args(["-c", "exec -a agy sleep 30"])
+            .env("GHOSTDECK_SURFACE_ID", &surface_id)
+            .spawn()
+            .expect("spawn");
+        let found = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            alive() == Some(true)
+        });
+        agent.kill().expect("kill");
+        agent.wait().expect("wait");
+        assert!(found);
+        assert_eq!(alive(), Some(false));
     }
 }

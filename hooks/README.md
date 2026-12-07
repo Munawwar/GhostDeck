@@ -46,6 +46,16 @@ GHOSTDECK_GEMINI_HOOKS_DISABLED=1
 GHOSTDECK_AGY_HOOKS_DISABLED=1
 ```
 
+## Codex remote control
+
+With `codex remote-control` enabled, Codex runs hooks in its shared
+background daemon instead of under the `codex` in your terminal, so the hook
+can't see the terminal's `GHOSTDECK_*` variables. GhostDeck then looks for the
+`codex` process in a GhostDeck terminal that is resuming the session, or else
+runs in the session's directory. When several terminals run Codex in the same
+directory, those already running another session are skipped; if it's still
+ambiguous, the session isn't recorded.
+
 ## Antigravity CLI notes
 
 `agy` reports less than Claude Code, so GhostDeck only uses what it sends

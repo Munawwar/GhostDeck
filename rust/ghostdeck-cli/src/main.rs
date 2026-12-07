@@ -1124,11 +1124,26 @@ fn persist_agent_hook_session(
         return result;
     }
 
+    let payload_cwd = hook_str(payload, &["cwd", "working_directory", "directory"]);
+    let detached = ghostdeck_env_value("GHOSTDECK_SURFACE_ID")
+        .is_none()
+        .then(|| {
+            let taken = store.live_surfaces_except(&session_id).unwrap_or_default();
+            detached_agent_process(agent, &session_id, payload_cwd, &taken)
+        })
+        .flatten();
+    let detached_env = |name: &str| {
+        detached
+            .as_ref()
+            .and_then(|(_, environ)| env_value_from_environ(environ, name))
+    };
     let workspace_id = parse_opt(args, "--workspace")
         .or_else(|| ghostdeck_env_value("GHOSTDECK_WORKSPACE_ID"))
+        .or_else(|| detached_env("GHOSTDECK_WORKSPACE_ID"))
         .filter(|value| !value.trim().is_empty());
     let surface_id = parse_opt(args, "--surface")
         .or_else(|| ghostdeck_env_value("GHOSTDECK_SURFACE_ID"))
+        .or_else(|| detached_env("GHOSTDECK_SURFACE_ID"))
         .filter(|value| !value.trim().is_empty());
     let (Some(workspace_id), Some(surface_id)) = (workspace_id, surface_id) else {
         write_agent_hook_debug(
@@ -1154,7 +1169,6 @@ fn persist_agent_hook_session(
     let starting = canonical_hook_event_name(event) == Some("SessionStart")
         && hook_str(payload, &["source"]) != Some("compact");
     let kept = existing.as_ref().filter(|_| !starting);
-    let payload_cwd = hook_str(payload, &["cwd", "working_directory", "directory"]);
     let cwd = kept
         .and_then(|record| record.cwd.clone())
         .or_else(|| payload_cwd.map(str::to_string))
@@ -1162,6 +1176,7 @@ fn persist_agent_hook_session(
     let pid = hook_str(payload, &["pid"])
         .and_then(|value| value.parse::<u32>().ok())
         .or_else(|| agent_ancestor_pid(agent))
+        .or_else(|| detached.as_ref().map(|(pid, _)| *pid))
         .or_else(|| existing.as_ref().and_then(|record| record.pid));
     let launch_command = kept
         .and_then(|record| record.launch_command.clone())
@@ -1290,21 +1305,24 @@ fn ghostdeck_env_value(name: &str) -> Option<String> {
         .or_else(|| ancestor_env_value(name))
 }
 
+/// The hook's ancestors, up to (not including) a shared daemon such as
+/// Codex's app-server, which runs hooks for every terminal.
+#[cfg(target_os = "linux")]
+fn hook_ancestors() -> impl Iterator<Item = u32> {
+    std::iter::successors(proc_parent_pid(std::process::id()), |pid| {
+        proc_parent_pid(*pid)
+    })
+    .take(8)
+    .take_while(|pid| {
+        *pid > 1
+            && !fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|raw| raw.split(|byte| *byte == 0).any(|arg| arg == b"app-server"))
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn agent_ancestor_pid(agent: agent_hooks::AgentKind) -> Option<u32> {
-    let needle = agent.store_name();
-    let mut pid = std::process::id();
-    for _ in 0..8 {
-        let parent = proc_parent_pid(pid)?;
-        if parent <= 1 || parent == pid {
-            return None;
-        }
-        if proc_identity_contains(parent, needle) {
-            return Some(parent);
-        }
-        pid = parent;
-    }
-    None
+    hook_ancestors().find(|pid| proc_identity_contains(*pid, agent.store_name()))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1329,22 +1347,76 @@ fn proc_identity_contains(pid: u32, needle: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn ancestor_env_value(name: &str) -> Option<String> {
-    let mut pid = std::process::id();
-    for _ in 0..8 {
-        let parent = proc_parent_pid(pid)?;
-        if parent <= 1 || parent == pid {
-            return None;
-        }
-        if let Some(value) = proc_env_value(parent, name) {
-            return Some(value);
-        }
-        pid = parent;
-    }
-    None
+    hook_ancestors().find_map(|pid| proc_env_value(pid, name))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn ancestor_env_value(_name: &str) -> Option<String> {
+    None
+}
+
+/// Codex's remote-control daemon runs hooks outside the terminal, so neither
+/// the hook's environment nor its ancestors name the GhostDeck surface. Find
+/// the agent's terminal process instead: the one resuming this session, else
+/// the one in the session's directory. Among several surfaces, skip those
+/// whose agent runs another session; still several means unknown.
+#[cfg(target_os = "linux")]
+fn detached_agent_process(
+    agent: agent_hooks::AgentKind,
+    session_id: &str,
+    cwd: Option<&str>,
+    taken: &[String],
+) -> Option<(u32, Vec<u8>)> {
+    let candidates: Vec<(u32, Vec<u8>, String)> = fs::read_dir("/proc")
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| proc_identity_contains(*pid, agent.store_name()))
+        .filter_map(|pid| {
+            let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+            let surface = env_value_from_environ(&environ, "GHOSTDECK_SURFACE_ID")?;
+            Some((pid, environ, surface))
+        })
+        .collect();
+    let resuming = |pid: u32| {
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| {
+            raw.split(|byte| *byte == 0)
+                .any(|arg| arg == session_id.as_bytes())
+        })
+    };
+    let in_cwd = |pid: u32| {
+        cwd.is_some_and(|cwd| {
+            fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|dir| dir == Path::new(cwd))
+        })
+    };
+    // The npm shim and its native binary both match, in the same surface.
+    let single = |matches: &[&(u32, Vec<u8>, String)]| {
+        let first = matches.first()?;
+        matches
+            .iter()
+            .all(|(_, _, surface)| *surface == first.2)
+            .then(|| (first.0, first.1.clone()))
+    };
+    let unique = |matches: Vec<&(u32, Vec<u8>, String)>| {
+        single(&matches).or_else(|| {
+            let free: Vec<_> = matches
+                .into_iter()
+                .filter(|c| !taken.contains(&c.2))
+                .collect();
+            single(&free)
+        })
+    };
+    let pick =
+        |test: &dyn Fn(u32) -> bool| unique(candidates.iter().filter(|c| test(c.0)).collect());
+    pick(&resuming).or_else(|| pick(&in_cwd))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detached_agent_process(
+    _agent: agent_hooks::AgentKind,
+    _session_id: &str,
+    _cwd: Option<&str>,
+    _taken: &[String],
+) -> Option<(u32, Vec<u8>)> {
     None
 }
 
@@ -3466,6 +3538,50 @@ mod cli_arg_tests {
             ]
         );
         assert!(!default_hook_targets().contains(&agent_hooks::AgentKind::OpenCode));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_run_hooks_find_the_agent_terminal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (proj, other) = (dir.path().join("proj"), dir.path().join("other"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let tag = format!("detached-{}", std::process::id());
+        let spawn = |cwd: &Path, surface: &str, args: &str| {
+            std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!("exec -a codex bash -c 'sleep 30; true' codex {args}"),
+                ])
+                .current_dir(cwd)
+                .env("GHOSTDECK_SURFACE_ID", format!("{tag}-{surface}"))
+                .spawn()
+                .expect("spawn")
+        };
+        let mut agents = [spawn(&proj, "a", ""), spawn(&other, "b", "")];
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let surface = |session: &str, cwd: &Path, taken: &[String]| {
+            detached_agent_process(agent_hooks::AgentKind::Codex, session, cwd.to_str(), taken)
+                .and_then(|(_, environ)| env_value_from_environ(&environ, "GHOSTDECK_SURFACE_ID"))
+        };
+        assert_eq!(surface("s1", &proj, &[]), Some(format!("{tag}-a")));
+        assert_eq!(surface("s1", &dir.path().join("nowhere"), &[]), None);
+
+        let mut more = [
+            spawn(&proj, "c", ""),
+            spawn(&proj, "d", &format!("resume {tag}")),
+        ];
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(surface(&tag, &proj, &[]), Some(format!("{tag}-d")));
+        assert_eq!(surface("s2", &proj, &[]), None);
+        let taken = [format!("{tag}-a"), format!("{tag}-d")];
+        assert_eq!(surface("s2", &proj, &taken), Some(format!("{tag}-c")));
+
+        for agent in agents.iter_mut().chain(more.iter_mut()) {
+            agent.kill().unwrap();
+            agent.wait().unwrap();
+        }
     }
 
     #[test]

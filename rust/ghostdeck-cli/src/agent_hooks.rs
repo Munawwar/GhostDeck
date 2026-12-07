@@ -180,6 +180,22 @@ impl AgentHookSessionStore {
         self.save(&file)
     }
 
+    /// Surfaces where another session's agent is still running.
+    pub(crate) fn live_surfaces_except(&self, session_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .load()?
+            .sessions
+            .into_values()
+            .filter(|other| other.session_id != session_id && other.exited_at.is_none())
+            .filter(|other| {
+                other
+                    .pid
+                    .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+            })
+            .map(|other| other.surface_id)
+            .collect())
+    }
+
     pub(crate) fn remove(&self, session_id: &str) -> Result<()> {
         let Some(session_id) = normalized(session_id) else {
             return Ok(());
