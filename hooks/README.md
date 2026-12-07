@@ -66,5 +66,9 @@ reliably:
   quit (this also covers any agent that crashed or was killed).
 - `SessionStart` only fires on a new conversation's first prompt, so the
   session is also recorded from `PreInvocation`.
+- It names each conversation but never sets the terminal title, so after
+  each prompt and reply GhostDeck sets the tab title to that name (from
+  `~/.gemini/antigravity-cli/annotations/<conversation>.pbtxt`), the same
+  way a program's own title would be set.
 - `PreToolUse` is deliberately not hooked: `agy` denies the tool call when a
   hook returns no decision.

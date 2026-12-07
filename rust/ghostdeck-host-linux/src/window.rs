@@ -318,6 +318,30 @@ fn parse_pane_handle(raw: &str) -> Option<u32> {
     normalize_pane_handle(raw).parse::<u32>().ok()
 }
 
+/// The terminal surface a control request targets, with its ids for the reply.
+fn resolve_surface(
+    state: &Rc<RefCell<AppState>>,
+    target: &WorkspaceTarget,
+    surface_hint: Option<&str>,
+) -> Result<(serde_json::Value, crate::terminal::TerminalHandle), crate::control_bridge::BridgeError>
+{
+    let app_state = state.borrow();
+    let workspace = workspace_index_for_target(&app_state, target)
+        .map(|index| &app_state.workspaces[index])
+        .ok_or_else(|| crate::control_bridge::BridgeError::not_found("workspace not found"))?;
+    let (surface_id, handle) = pane::terminal_handle_for_root(&workspace.root, surface_hint)
+        .ok_or_else(|| {
+            crate::control_bridge::BridgeError::not_found("terminal surface not found")
+        })?;
+    let payload = serde_json::json!({
+        "workspace_id": workspace.id.as_str(),
+        "workspace_ref": workspace_ref(&workspace.id),
+        "surface_id": surface_id.as_str(),
+        "surface_ref": surface_ref(&surface_id),
+    });
+    Ok((payload, handle))
+}
+
 fn workspace_index_for_target(state: &AppState, target: &WorkspaceTarget) -> Option<usize> {
     match target {
         WorkspaceTarget::Active => (!state.workspaces.is_empty()).then_some(state.active_idx),
@@ -4720,53 +4744,31 @@ fn handle_control_command(state: &State, command: ControlCommand) {
             surface_hint,
             reply,
         } => {
-            let resolved = {
-                let app_state = state.borrow();
-                workspace_index_for_target(&app_state, &target)
-            };
-
-            let Some(index) = resolved else {
-                let _ = reply.send(Err(crate::control_bridge::BridgeError::not_found(
-                    "workspace not found",
-                )));
-                return;
-            };
-
-            let target = {
-                let app_state = state.borrow();
-                let workspace = &app_state.workspaces[index];
-                pane::terminal_handle_for_root(&workspace.root, surface_hint.as_deref()).map(
-                    |(surface_id, handle)| {
-                        (
-                            serde_json::json!({
-                                "workspace_id": workspace.id.as_str(),
-                                "workspace_ref": workspace_ref(&workspace.id),
-                                "surface_id": surface_id.as_str(),
-                                "surface_ref": surface_ref(&surface_id),
-                            }),
-                            handle,
-                        )
-                    },
-                )
-            };
-
-            let Some((mut payload, handle)) = target else {
-                let _ = reply.send(Err(crate::control_bridge::BridgeError::not_found(
-                    "terminal surface not found",
-                )));
-                return;
-            };
-
-            let Some(text) = handle.read_viewport_text() else {
-                let _ = reply.send(Err(crate::control_bridge::BridgeError::internal(
-                    "surface.read_text failed",
-                )));
-                return;
-            };
-            if let Some(map) = payload.as_object_mut() {
-                map.insert("text".to_string(), serde_json::Value::String(text));
-            }
-            let _ = reply.send(Ok(payload));
+            let result = resolve_surface(state, &target, surface_hint.as_deref()).and_then(
+                |(mut payload, handle)| {
+                    let text = handle.read_viewport_text().ok_or_else(|| {
+                        crate::control_bridge::BridgeError::internal("surface.read_text failed")
+                    })?;
+                    payload["text"] = serde_json::Value::String(text);
+                    Ok(payload)
+                },
+            );
+            let _ = reply.send(result);
+        }
+        ControlCommand::SetSurfaceTitle {
+            target,
+            surface_hint,
+            title,
+            reply,
+        } => {
+            let result = resolve_surface(state, &target, surface_hint.as_deref()).map(
+                |(mut payload, handle)| {
+                    handle.set_program_title(&title);
+                    payload["ok"] = serde_json::Value::Bool(true);
+                    payload
+                },
+            );
+            let _ = reply.send(result);
         }
         ControlCommand::SendKey {
             target,

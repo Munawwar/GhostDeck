@@ -888,14 +888,35 @@ async fn run_agent_hook(
             .await;
     }
 
+    let workspace = parse_opt(args, "--workspace")
+        .or_else(|| ghostdeck_env_value("GHOSTDECK_WORKSPACE_ID"))
+        .filter(|s| !s.is_empty());
+    // agy names each conversation but never sends a terminal title, so show
+    // that name the way Claude and Codex set theirs.
+    let agy_title = (agent == agent_hooks::AgentKind::Antigravity)
+        .then(|| hook_str(&payload, &["conversationId"]))
+        .flatten()
+        .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .and_then(|id| {
+            let path = format!(".gemini/antigravity-cli/annotations/{id}.pbtxt");
+            fs::read_to_string(dirs::home_dir()?.join(path)).ok()
+        })
+        .and_then(|annotation| text_proto_string(&annotation, "title"));
+    if let (Some(title), Some(surface)) = (agy_title, ghostdeck_env_value("GHOSTDECK_SURFACE_ID")) {
+        let _ = call_in_workspace_scope(
+            client,
+            workspace.clone(),
+            "surface.set_title",
+            json!({ "surface_id": surface, "title": title }),
+        )
+        .await;
+    }
+
     if let Some((title, body)) = agent_hook_notification(agent, &event, &payload) {
         params.insert("title".to_string(), Value::String(title));
         if !body.is_empty() {
             params.insert("body".to_string(), Value::String(body));
         }
-        let workspace = parse_opt(args, "--workspace")
-            .or_else(|| ghostdeck_env_value("GHOSTDECK_WORKSPACE_ID"))
-            .filter(|s| !s.is_empty());
         let _ = call_in_workspace_scope(
             client,
             workspace,
@@ -906,6 +927,42 @@ async fn run_agent_hook(
     }
 
     Ok(agent_hook_output(&event, &payload))
+}
+
+/// A top-level string field from a protobuf text-format file, unescaped.
+fn text_proto_string(text: &str, field: &str) -> Option<String> {
+    let key = format!("{field}:\"");
+    let (at, _) = text.match_indices(&key).find(|(at, _)| {
+        text[..*at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '{')
+    })?;
+    let mut bytes = text.as_bytes()[at + key.len()..].iter().copied().peekable();
+    let mut out = Vec::new();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => return Some(String::from_utf8_lossy(&out).into_owned()),
+            b'\\' => out.push(match bytes.next()? {
+                b'n' => b'\n',
+                b't' => b'\t',
+                digit @ b'0'..=b'7' => {
+                    let mut value = u32::from(digit - b'0');
+                    for _ in 0..2 {
+                        let Some(next @ b'0'..=b'7') = bytes.peek().copied() else {
+                            break;
+                        };
+                        value = value * 8 + u32::from(next - b'0');
+                        bytes.next();
+                    }
+                    value as u8
+                }
+                other => other,
+            }),
+            _ => out.push(byte),
+        }
+    }
+    None
 }
 
 /// Title + body to show for a hook event, or `None` when it should stay silent.
@@ -3582,6 +3639,21 @@ mod cli_arg_tests {
             agent.kill().unwrap();
             agent.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn text_proto_string_unescapes_agy_titles() {
+        let annotation = "title:\"Fix \\\"quotes\\\" \\303\\251t\\303\\251 \\\\ ok\"  last_user_view_time:{seconds:1}";
+        assert_eq!(
+            text_proto_string(annotation, "title").as_deref(),
+            Some("Fix \"quotes\" été \\ ok")
+        );
+        assert_eq!(
+            text_proto_string("title:\"\\0012\"", "title").as_deref(),
+            Some("\u{1}2")
+        );
+        assert_eq!(text_proto_string("title:\"unterminated", "title"), None);
+        assert_eq!(text_proto_string("subtitle:\"x\"", "title"), None);
     }
 
     #[test]

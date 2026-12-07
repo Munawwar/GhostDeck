@@ -129,6 +129,13 @@ pub enum ControlCommand {
         surface_hint: Option<String>,
         reply: mpsc::Sender<BridgeResult>,
     },
+    /// Set the title as if the surface's program had sent a title escape.
+    SetSurfaceTitle {
+        target: WorkspaceTarget,
+        surface_hint: Option<String>,
+        title: String,
+        reply: mpsc::Sender<BridgeResult>,
+    },
     CreateWorkspace {
         name: Option<String>,
         cwd: Option<String>,
@@ -194,6 +201,7 @@ impl ControlCommand {
             | Self::ListSurfaces { reply, .. }
             | Self::SurfaceHealth { reply, .. }
             | Self::ReadSurfaceText { reply, .. }
+            | Self::SetSurfaceTitle { reply, .. }
             | Self::CreateWorkspace { reply, .. }
             | Self::SelectWorkspace { reply, .. }
             | Self::RenameWorkspace { reply, .. }
@@ -628,6 +636,32 @@ fn handle_method(
                 ControlCommand::ReadSurfaceText {
                     target,
                     surface_hint,
+                    reply,
+                },
+                rx,
+            )
+        }
+        "surface.set_title" => {
+            let Some(title) = optional_string(params, &["title"]) else {
+                return error_response(
+                    id,
+                    BridgeError::invalid_params("surface.set_title requires title"),
+                );
+            };
+            let target = match parse_optional_workspace_target(params, true) {
+                Ok(target) => target,
+                Err(error) => return error_response(id, error),
+            };
+            let surface_hint = match optional_surface_handle(params, &["surface_id"]) {
+                Ok(surface_hint) => surface_hint,
+                Err(error) => return error_response(id, error),
+            };
+            let (reply, rx) = mpsc::channel();
+            (
+                ControlCommand::SetSurfaceTitle {
+                    target,
+                    surface_hint,
+                    title,
                     reply,
                 },
                 rx,

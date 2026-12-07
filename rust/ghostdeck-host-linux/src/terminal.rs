@@ -342,6 +342,22 @@ impl TerminalHandle {
         }
     }
 
+    /// Same path as a title escape from the program, so its next one wins.
+    pub fn set_program_title(&self, title: &str) {
+        let Some(surface) = *self.surface_cell.borrow() else {
+            return;
+        };
+        SURFACE_MAP.with(|map| {
+            if let Some(cb) = map
+                .borrow()
+                .get(&(surface as usize))
+                .and_then(|entry| entry.on_title_changed.as_ref())
+            {
+                cb(title);
+            }
+        });
+    }
+
     pub fn read_viewport_text(&self) -> Option<String> {
         let Some(surface) = *self.surface_cell.borrow() else {
             return Some(String::new());
