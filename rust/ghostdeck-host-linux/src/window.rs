@@ -1078,12 +1078,11 @@ fn sync_sidebar_rows(state: &AppState) {
     } else {
         gtk::Align::Fill
     });
-    let (icon, label) = if compact {
-        ("ghostdeck-sidebar-expand-symbolic", "Expand sidebar")
+    let label = if compact {
+        "Expand sidebar"
     } else {
-        ("ghostdeck-sidebar-collapse-symbolic", "Collapse sidebar")
+        "Collapse sidebar"
     };
-    state.sidebar_mode_btn.set_icon_name(icon);
     state.sidebar_mode_btn.set_tooltip_text(Some(label));
     state
         .sidebar_mode_btn
@@ -1655,7 +1654,10 @@ pub fn build_window(app: &adw::Application, app_started_at: i64) {
     new_ws_btn.add_css_class("ghostdeck-sidebar-btn");
     set_new_workspace_button_mode(&new_ws_btn, false);
     sidebar_title.append(&new_ws_btn);
-    let sidebar_mode_btn = gtk::Button::builder().valign(gtk::Align::Center).build();
+    let sidebar_mode_btn = gtk::Button::builder()
+        .icon_name("ghostdeck-sidebar-symbolic")
+        .valign(gtk::Align::Center)
+        .build();
     sidebar_mode_btn.add_css_class("ghostdeck-sidebar-btn");
     sidebar_title.append(&sidebar_mode_btn);
 
