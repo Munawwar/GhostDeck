@@ -926,7 +926,7 @@ async fn run_agent_hook(
         .await;
     }
 
-    Ok(agent_hook_output(&event, &payload))
+    Ok(agent_hook_output(agent, &event, &payload))
 }
 
 /// A top-level string field from a protobuf text-format file, unescaped.
@@ -1039,7 +1039,14 @@ fn agent_hook_notification(
     }
 }
 
-fn agent_hook_output(event: &str, payload: &Value) -> Value {
+fn agent_hook_output(agent: agent_hooks::AgentKind, event: &str, payload: &Value) -> Value {
+    // agy parses hook stdout strictly via protojson and rejects unknown fields
+    // like `continue`; an empty object is valid for SessionStart, PreInvocation,
+    // and Stop.
+    if agent == agent_hooks::AgentKind::Antigravity {
+        return json!({});
+    }
+
     let canonical_event = canonical_hook_event_name(event);
     let mut output = Map::new();
     output.insert("continue".to_string(), Value::Bool(true));
@@ -1887,8 +1894,12 @@ fn hook_command(agent: agent_hooks::AgentKind, event: &str) -> Result<String> {
         agent.store_name().to_ascii_uppercase()
     );
     let ghostdeck_command = hook_cli_command()?;
+    let fallback = match agent {
+        agent_hooks::AgentKind::Antigravity => "{}",
+        _ => r#"{"continue":true,"suppressOutput":false}"#,
+    };
     Ok(format!(
-        "[ \"${{{disable_var}:-}}\" != \"1\" ] && {ghostdeck_command} --json hooks {} {} || echo '{{\"continue\":true,\"suppressOutput\":false}}'",
+        "[ \"${{{disable_var}:-}}\" != \"1\" ] && {ghostdeck_command} --json hooks {} {} || echo '{fallback}'",
         agent.store_name(),
         event
     ))
@@ -3735,7 +3746,11 @@ mod cli_arg_tests {
 
     #[test]
     fn stop_hook_output_matches_codex_schema_shape() {
-        let output = agent_hook_output("stop", &json!({ "session_id": "session-a" }));
+        let output = agent_hook_output(
+            agent_hooks::AgentKind::Codex,
+            "stop",
+            &json!({ "session_id": "session-a" }),
+        );
 
         assert_eq!(
             output,
@@ -3749,6 +3764,7 @@ mod cli_arg_tests {
     #[test]
     fn session_start_hook_output_uses_camel_case_specific_output() {
         let output = agent_hook_output(
+            agent_hooks::AgentKind::Claude,
             "session-start",
             &json!({ "additionalContext": "GhostDeck session restore tracking active." }),
         );
@@ -3764,6 +3780,22 @@ mod cli_arg_tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn antigravity_hook_output_is_empty_protojson_object() {
+        for event in ["session-start", "prompt-submit", "stop"] {
+            assert_eq!(
+                agent_hook_output(
+                    agent_hooks::AgentKind::Antigravity,
+                    event,
+                    &json!({ "conversationId": "conv-1" }),
+                ),
+                json!({})
+            );
+        }
+        let cmd = hook_command(agent_hooks::AgentKind::Antigravity, "stop").expect("hook command");
+        assert!(cmd.ends_with("|| echo '{}'"), "got: {cmd}");
     }
 
     #[test]
