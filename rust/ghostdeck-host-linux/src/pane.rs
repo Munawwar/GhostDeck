@@ -1183,9 +1183,14 @@ pub const PANE_CSS: &str = r#"
     color: alpha(@window_fg_color, 0.72);
     background: alpha(@window_fg_color, 0.04);
 }
-.ghostdeck-tab-active {
+.ghostdeck-tab-active,
+.ghostdeck-tab-active:hover {
     color: @window_fg_color;
     background: alpha(@window_fg_color, 0.08);
+    box-shadow: inset 0 -2px 0 0 @accent_color;
+}
+.ghostdeck-tab-active:backdrop {
+    box-shadow: inset 0 -2px 0 0 alpha(@window_fg_color, 0.35);
 }
 .ghostdeck-tab-unread,
 .ghostdeck-tab-unread:hover,
@@ -1203,6 +1208,9 @@ pub const PANE_CSS: &str = r#"
     min-width: 0;
     color: alpha(@window_fg_color, 0.28);
     margin-left: 4px;
+}
+.ghostdeck-tab-active .ghostdeck-tab-close {
+    color: alpha(@window_fg_color, 0.5);
 }
 .ghostdeck-tab-close:hover {
     color: alpha(@window_fg_color, 0.8);
